@@ -28,6 +28,13 @@
                 data.bossNonce = bossConfig.nonce || null;
                 data.bossAttackToken = bossConfig.attackToken || null;
             }
+            if (typeof KMN !== 'undefined' && KMN) {
+                data.kmn = {
+                    uid: KMN.uid || null,
+                    ajax: KMN.ajax || null,
+                    nonce: (KMN.nonce && typeof KMN.nonce === 'object') ? KMN.nonce : null
+                };
+            }
         } catch (e) {
             // Return partial or empty data on read error
         }

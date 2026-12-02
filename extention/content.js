@@ -63,7 +63,8 @@ if (window !== window.top) {
             kmRewardAct: null,
             kmCheckAct: null,
             kmRewardNonce: null,
-            kmCheckNonce: null
+            kmCheckNonce: null,
+            kmAjaxUrl: null
         },
         miningConfig: {
             mineId: null,
@@ -267,7 +268,7 @@ if (window !== window.top) {
     function extractAssignedJsonObject(html, varNames) {
         if (!html || !Array.isArray(varNames)) return null;
         for (const varName of varNames) {
-            const assignRegex = new RegExp(`(?:window\\.)?${varName}\\s*=\\s*\\{`);
+            const assignRegex = new RegExp(`(?:window\\.${varName}\\b|window\\[["']${varName}["']\\]|\\b${varName}\\b)\\s*=\\s*\\{`);
             const match = assignRegex.exec(html);
             if (!match) continue;
 
@@ -1274,15 +1275,29 @@ if (window !== window.top) {
     // ============= MINING NONCES (RIÊNG BIỆT) =============
     async function fetchMiningNonces() {
         console.log("⛏️ Đang tải Mining Nonces...");
+        let lastFetchUrl = null;
+        let lastParsedHtml = null;
+        let lastTokenType = null;
 
         const fetchPage = async (url) => {
+            let lastError = null;
             for (let i = 0; i < 3; i++) {
                 try {
-                    await sleep(i === 0 ? 250 : 1200 * i);
-                    const res = await fetch(`${CONFIG.baseUrl}${url}`, { credentials: "include" });
-                    if (res.ok) return await res.text();
-                } catch (e) { }
+                    await sleep(i === 0 ? 250 : 1200 * i, null);
+                    const res = await fetch(`${CONFIG.baseUrl}${url}`, {
+                        credentials: "include",
+                        cache: "no-store"
+                    });
+                    if (res.ok) {
+                        lastFetchUrl = res.url || `${CONFIG.baseUrl}${url}`;
+                        return await res.text();
+                    }
+                    lastError = `HTTP ${res.status}`;
+                } catch (e) {
+                    lastError = e?.message || 'Network error';
+                }
             }
+            log(`⛏️ ⚠️ Fetch ${url} thất bại (${lastError || 'unknown'})`, "warning");
             return null;
         };
 
@@ -1295,92 +1310,202 @@ if (window !== window.top) {
             return null;
         };
 
+        const miningPatterns = {
+            securityToken: [
+                /hh3dData\.securityToken\s*=\s*["']([A-Za-z0-9+/=%]{30,})["']/i,
+                /hh3dData\s*=\s*\{[^}]*["']?securityToken["']?\s*:\s*["']([A-Za-z0-9+/=%]{30,})["']/i,
+                /["']securityToken["']\s*:\s*["']([A-Za-z0-9+/=%]{30,})["']/i,
+            ],
+            mining: [
+                /["']nonce["']\s*:\s*\{[^}]*["']list["']\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /hh3dData\.act\.kmList[^}]*["']?security["']?\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /load_mines_by_type[^}]*["']?security["']?\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /mine_type[^}]*["']?security["']?\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /["']?security["']?\s*:\s*["']([a-f0-9]{8,})["'][^}]*(?:hh3dData\.act\.kmList|load_mines_by_type)/i,
+            ],
+            enterMine: [
+                /["']nonce["']\s*:\s*\{[^}]*["']enter["']\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /hh3dData\.act\.kmEnter[^}]*["']?security["']?\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /enter_mine[^}]*["']?security["']?\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /["']?security["']?\s*:\s*["']([a-f0-9]{8,})["'][^}]*(?:hh3dData\.act\.kmEnter|enter_mine)/i,
+            ],
+            claimMine: [
+                /["']nonce["']\s*:\s*\{[^}]*["']claim["']\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /hh3dData\.act\.kmClaim[^}]*["']?security["']?\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /claim_mycred_reward[^}]*["']?security["']?\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /["']?security["']?\s*:\s*["']([a-f0-9]{8,})["'][^}]*(?:hh3dData\.act\.kmClaim|claim_mycred_reward)/i,
+            ],
+            getUsersMine: [
+                /["']nonce["']\s*:\s*\{[^}]*["']users["']\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /hh3dData\.act\.kmUsers[^}]*["']?security["']?\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /get_users_in_mine[^}]*["']?security["']?\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /["']?security["']?\s*:\s*["']([a-f0-9]{8,})["'][^}]*(?:hh3dData\.act\.kmUsers|get_users_in_mine)/i,
+            ],
+            kmRewardNonce: [
+                /["']nonce["']\s*:\s*\{[^}]*["']reward["']\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /hh3dData\.act\.kmReward[^}]*["']?security["']?\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /claim_reward_km[^}]*["']?security["']?\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /["']?security["']?\s*:\s*["']([a-f0-9]{8,})["'][^}]*(?:hh3dData\.act\.kmReward|claim_reward_km)/i,
+            ],
+            kmCheckNonce: [
+                /["']nonce["']\s*:\s*\{[^}]*["']check["']\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /hh3dData\.act\.kmCheck[^}]*["']?security["']?\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /check_and_display_reward[^}]*["']?security["']?\s*:\s*["']([a-f0-9]{8,})["']/i,
+                /["']?security["']?\s*:\s*["']([a-f0-9]{8,})["'][^}]*(?:hh3dData\.act\.kmCheck|check_and_display_reward)/i,
+            ],
+        };
+
+        const kmnNonceKeyMap = [
+            ['mining', 'list'],
+            ['enterMine', 'enter'],
+            ['claimMine', 'claim'],
+            ['getUsersMine', 'users'],
+            ['kmRewardNonce', 'reward'],
+            ['kmCheckNonce', 'check']
+        ];
+
+        const parseMiningHtml = (html) => {
+            if (!html) return;
+            lastParsedHtml = html;
+
+            const hh3dObj = extractAssignedJsonObject(html, ['hh3dData']);
+            const kmnObj = extractAssignedJsonObject(html, ['KMN']);
+            const kmnNonce = (kmnObj?.nonce && typeof kmnObj.nonce === 'object') ? kmnObj.nonce : null;
+            if (kmnObj?.ajax && typeof kmnObj.ajax === 'string') {
+                CONFIG.nonces.kmAjaxUrl = kmnObj.ajax;
+            }
+            if (hh3dObj?.tokenType) {
+                lastTokenType = hh3dObj.tokenType;
+            }
+            let miningAct = (hh3dObj?.act && typeof hh3dObj.act === 'object') ? { ...hh3dObj.act } : {};
+
+            const miningDecrypted = decryptHh3dActions(html);
+            if (miningDecrypted) {
+                miningAct = { ...miningAct, ...miningDecrypted };
+            }
+
+            CONFIG.nonces.kmListAct = miningAct.kmList || CONFIG.nonces.kmListAct || "load_mines_by_type";
+            CONFIG.nonces.kmEnterAct = miningAct.kmEnter || CONFIG.nonces.kmEnterAct || "enter_mine";
+            CONFIG.nonces.kmClaimAct = miningAct.kmClaim || CONFIG.nonces.kmClaimAct || "claim_mycred_reward";
+            CONFIG.nonces.kmUsersAct = miningAct.kmUsers || CONFIG.nonces.kmUsersAct || "get_users_in_mine";
+            CONFIG.nonces.kmRewardAct = miningAct.kmReward || CONFIG.nonces.kmRewardAct || "claim_reward_km";
+            CONFIG.nonces.kmCheckAct = miningAct.kmCheck || CONFIG.nonces.kmCheckAct || "check_and_display_reward";
+
+            const rawToken = hh3dObj?.securityToken || extractSecurity(html, miningPatterns.securityToken);
+            if (rawToken) {
+                try {
+                    CONFIG.nonces.securityTokenMiner = decodeURIComponent(rawToken);
+                } catch (e) {
+                    CONFIG.nonces.securityTokenMiner = rawToken;
+                }
+            }
+
+            if (!CONFIG.nonces.restNonce && hh3dObj?.restNonce) {
+                CONFIG.nonces.restNonce = hh3dObj.restNonce;
+                if (!CONFIG.nonces.wp) CONFIG.nonces.wp = hh3dObj.restNonce;
+            }
+
+            for (const [prop, kmnKey] of kmnNonceKeyMap) {
+                CONFIG.nonces[prop] = kmnNonce?.[kmnKey] || extractSecurity(html, miningPatterns[prop]) || CONFIG.nonces[prop];
+            }
+
+            if (!CONFIG.nonces.userid) {
+                CONFIG.nonces.userid = (hh3dObj?.userId ? String(hh3dObj.userId) : null)
+                    || (kmnObj?.uid ? String(kmnObj.uid) : null)
+                    || extractSecurity(html, [
+                        /["']?current_user_id["']?\s*:\s*["']?(\d+)["']?/i,
+                        /["']?userId["']?\s*:\s*["']?(\d+)["']?/i
+                    ]);
+            }
+        };
+
         const miningPage = await fetchPage(CONFIG.pages.mining);
-        if (!miningPage) {
+        let parsedAnyHtml = false;
+        if (miningPage) {
+            parseMiningHtml(miningPage);
+            parsedAnyHtml = true;
+        }
+
+        const isOnMiningPage = window.location.pathname.includes('/khoang-mach');
+        if ((!miningPage || !CONFIG.nonces.mining || !CONFIG.nonces.securityTokenMiner) && isOnMiningPage) {
+            const domHtml = document.documentElement?.outerHTML;
+            if (domHtml) {
+                parseMiningHtml(domHtml);
+                parsedAnyHtml = true;
+            }
+            const missingMiningNonce = kmnNonceKeyMap.some(([prop]) => !CONFIG.nonces[prop]);
+            if (!CONFIG.nonces.securityTokenMiner || !CONFIG.nonces.userid || missingMiningNonce) {
+                try {
+                    const pageData = await injectAndReadHh3dData();
+                    if (!CONFIG.nonces.securityTokenMiner && pageData?.securityToken) {
+                        CONFIG.nonces.securityTokenMiner = pageData.securityToken;
+                    }
+                    if (!CONFIG.nonces.userid && (pageData?.userId || pageData?.kmn?.uid)) {
+                        CONFIG.nonces.userid = String(pageData.userId || pageData.kmn.uid);
+                    }
+                    if (!CONFIG.nonces.kmAjaxUrl && pageData?.kmn?.ajax) {
+                        CONFIG.nonces.kmAjaxUrl = pageData.kmn.ajax;
+                    }
+                    if (pageData?.kmn?.nonce) {
+                        for (const [prop, kmnKey] of kmnNonceKeyMap) {
+                            if (!CONFIG.nonces[prop] && pageData.kmn.nonce[kmnKey]) {
+                                CONFIG.nonces[prop] = pageData.kmn.nonce[kmnKey];
+                            }
+                        }
+                    }
+                } catch (e) { }
+            }
+        }
+
+        if (!parsedAnyHtml) {
             log("⛏️ ❌ Không thể fetch trang /khoang-mach", "error");
             return false;
         }
 
-        // Fetch action strings from hh3dData + encrypted act payload
-        const matchHh3d = miningPage.match(/var\s+hh3dData\s*=\s*({[^;]+})/);
-        let miningAct = {};
-        if (matchHh3d) {
-            try {
-                const pd = JSON.parse(matchHh3d[1]);
-                if (pd.act) miningAct = pd.act;
-            } catch (e) { }
-        }
-        const miningDecrypted = decryptHh3dActions(miningPage);
-        if (miningDecrypted) {
-            miningAct = { ...miningAct, ...miningDecrypted };
-        }
-
-        CONFIG.nonces.kmListAct = miningAct.kmList || CONFIG.nonces.kmListAct || "load_mines_by_type";
-        CONFIG.nonces.kmEnterAct = miningAct.kmEnter || CONFIG.nonces.kmEnterAct || "enter_mine";
-        CONFIG.nonces.kmClaimAct = miningAct.kmClaim || CONFIG.nonces.kmClaimAct || "claim_mycred_reward";
-        CONFIG.nonces.kmUsersAct = miningAct.kmUsers || CONFIG.nonces.kmUsersAct || "get_users_in_mine";
-        CONFIG.nonces.kmRewardAct = miningAct.kmReward || CONFIG.nonces.kmRewardAct || "claim_reward_km";
-        CONFIG.nonces.kmCheckAct = miningAct.kmCheck || CONFIG.nonces.kmCheckAct || "check_and_display_reward";
-
-        const miningPatterns = {
-            securityToken: [
-                /hh3dData\.securityToken\s*=\s*["']([A-Za-z0-9+/=%]{30,})["']/i,
-                /hh3dData\s*=\s*\{[^}]*securityToken\s*:\s*["']([A-Za-z0-9+/=%]{30,})["']/i,
-                /"securityToken"\s*:\s*"([A-Za-z0-9+/=%]{30,})"/i,
-            ],
-            mining: [
-                /hh3dData\.act\.kmList[^}]*security[":\s]+["']([a-f0-9]{10})["']/i,
-                /load_mines_by_type[^}]*security[":\s]+["']([a-f0-9]{10})["']/i,
-                /mine_type[^}]*security[":\s]+["']([a-f0-9]{10})["']/i,
-            ],
-            enterMine: [
-                /hh3dData\.act\.kmEnter[^}]*security[":\s]+["']([a-f0-9]{10})["']/i,
-                /enter_mine[^}]*security[":\s]+["']([a-f0-9]{10})["']/i
-            ],
-            claimMine: [
-                /hh3dData\.act\.kmClaim[^}]*security[":\s]+["']([a-f0-9]{10})["']/i,
-                /claim_mycred_reward[^}]*security[":\s]+["']([a-f0-9]{10})["']/i
-            ],
-            getUsersMine: [
-                /hh3dData\.act\.kmUsers[^}]*security[":\s]+["']([a-f0-9]{10})["']/i,
-                /get_users_in_mine[^}]*security[":\s]+["']([a-f0-9]{10})["']/i
-            ],
-            kmRewardNonce: [
-                /hh3dData\.act\.kmReward[^}]*security[":\s]+["']([a-f0-9]{10})["']/i,
-                /claim_reward_km[^}]*security[":\s]+["']([a-f0-9]{10})["']/i
-            ],
-            kmCheckNonce: [
-                /hh3dData\.act\.kmCheck[^}]*security[":\s]+["']([a-f0-9]{10})["']/i,
-                /check_and_display_reward[^}]*security[":\s]+["']([a-f0-9]{10})["']/i
-            ],
-        };
-
-        CONFIG.nonces.securityTokenMiner = extractSecurity(miningPage, miningPatterns.securityToken);
-        if (CONFIG.nonces.securityTokenMiner) {
-            CONFIG.nonces.securityTokenMiner = decodeURIComponent(CONFIG.nonces.securityTokenMiner);
-        }
-
-        CONFIG.nonces.mining = extractSecurity(miningPage, miningPatterns.mining);
-        CONFIG.nonces.enterMine = extractSecurity(miningPage, miningPatterns.enterMine);
-        CONFIG.nonces.claimMine = extractSecurity(miningPage, miningPatterns.claimMine);
-        CONFIG.nonces.getUsersMine = extractSecurity(miningPage, miningPatterns.getUsersMine);
-        CONFIG.nonces.kmRewardNonce = extractSecurity(miningPage, miningPatterns.kmRewardNonce);
-        CONFIG.nonces.kmCheckNonce = extractSecurity(miningPage, miningPatterns.kmCheckNonce);
-
-        if (!CONFIG.nonces.userid) {
-            CONFIG.nonces.userid = extractSecurity(miningPage, [
-                /current_user_id\s*:\s*["'](\d+)["']/i,
-                /userId\s*:\s*["']?(\d+)["']?/i
-            ]);
-        }
+        const requiredKeys = [
+            'securityTokenMiner',
+            'mining',
+            'enterMine',
+            'claimMine',
+            'getUsersMine',
+            'kmRewardNonce',
+            'kmCheckNonce',
+            'userid'
+        ];
+        const missingKeys = requiredKeys.filter(k => !CONFIG.nonces[k]);
 
         if (CONFIG.nonces.mining && CONFIG.nonces.securityTokenMiner) {
+            if (missingKeys.length > 0) {
+                log(`⛏️ ⚠️ Mining Nonces thiếu một số khóa phụ: ${missingKeys.join(', ')}`, "warning");
+            }
             log("⛏️ Mining Nonces loaded thành công", "success");
-        } else {
-            log("⛏️ ❌ Mining Nonces thiếu - Worker khoáng mạch sẽ lỗi!", "error");
+            return true;
         }
 
-        return true;
+        const diagUrl = lastFetchUrl || window.location.href;
+        const diagTokenType = lastTokenType || 'none';
+        const diagLen = lastParsedHtml ? lastParsedHtml.length : 0;
+        const diagTitle = (lastParsedHtml?.match(/<title[^>]*>([^<]+)<\/title>/i)?.[1] || '').trim().slice(0, 60);
+        const hasKmList = Boolean(lastParsedHtml?.includes('kmList'));
+        const hasLoadMines = Boolean(lastParsedHtml?.includes('load_mines_by_type'));
+        const hasKmn = Boolean(lastParsedHtml?.includes('KMN'));
+        let diagExtra = '';
+        if (hasKmList && lastParsedHtml) {
+            const idx = lastParsedHtml.indexOf('kmList');
+            const snippet = lastParsedHtml.slice(Math.max(0, idx - 60), Math.min(lastParsedHtml.length, idx + 120)).replace(/\s+/g, ' ').trim();
+            diagExtra = ` | snippet=${snippet}`;
+        } else if (lastParsedHtml) {
+            const scripts = [...lastParsedHtml.matchAll(/<script[^>]+src=["']([^"']*(?:khoang|mine|km)[^"']*)["']/gi)]
+                .map(m => m[1])
+                .slice(0, 3);
+            if (scripts.length > 0) {
+                diagExtra = ` | scripts=${scripts.join(', ')}`;
+            }
+        }
+
+        log(`⛏️ ❌ Mining Nonces thiếu (${missingKeys.join(', ')}) - Worker khoáng mạch sẽ lỗi!`, "error");
+        log(`⛏️ [Diag] url=${diagUrl} | tokenType=${diagTokenType} | len=${diagLen} | title=${diagTitle} | hasKmList=${hasKmList} | hasLoadMines=${hasLoadMines} | hasKmn=${hasKmn}${diagExtra}`, "warning");
+        return false;
     }
 
     // ============= DAILY CHECK-IN =============
@@ -2644,6 +2769,31 @@ if (window !== window.top) {
         return 30 * 60 * 1000;                        // Khoáng Trung (silver) / mặc định: 30 phút
     }
 
+    function parseMiningTimeSpentMs(timeSpentStr) {
+        const str = String(timeSpentStr || '').trim();
+        if (!str) return null;
+        const hoursMatch = str.match(/(\d+)\s*giờ/i);
+        const minsMatch = str.match(/(\d+)\s*phút/i);
+        const secsMatch = str.match(/(\d+)\s*giây/i);
+        if (!hoursMatch && !minsMatch && !secsMatch) return null;
+        const hours = hoursMatch ? parseInt(hoursMatch[1], 10) : 0;
+        const mins = minsMatch ? parseInt(minsMatch[1], 10) : 0;
+        const secs = secsMatch ? parseInt(secsMatch[1], 10) : 0;
+        return ((hours * 3600) + (mins * 60) + secs) * 1000;
+    }
+
+    function formatMiningWaitMs(ms) {
+        const totalSec = Math.max(1, Math.ceil(ms / 1000));
+        const hours = Math.floor(totalSec / 3600);
+        const mins = Math.floor((totalSec % 3600) / 60);
+        const secs = totalSec % 60;
+        const parts = [];
+        if (hours > 0) parts.push(`${hours} giờ`);
+        if (mins > 0) parts.push(`${mins} phút`);
+        if (secs > 0 && hours === 0) parts.push(`${secs} giây`);
+        return parts.join(' ') || `${totalSec} giây`;
+    }
+
     async function checkAndClaimPendingMiningReward() {
         try {
             if (!CONFIG.nonces.kmCheckNonce || !CONFIG.nonces.kmRewardNonce || !CONFIG.nonces.securityTokenMiner) {
@@ -2653,7 +2803,7 @@ if (window !== window.top) {
                 return false;
             }
 
-            const checkRes = await postForm(CONFIG.endpoints.api, {
+            const checkRes = await postForm(CONFIG.nonces.kmAjaxUrl || CONFIG.endpoints.api, {
                 action: CONFIG.nonces.kmCheckAct || "check_and_display_reward",
                 security: CONFIG.nonces.kmCheckNonce
             });
@@ -2663,7 +2813,7 @@ if (window !== window.top) {
             }
 
             log("⛏️ Phát hiện phần thưởng Khoáng Mạch chưa nhận (bị sát hại/trục xuất) - Đang nhận...", "info");
-            const rewardRes = await postForm(CONFIG.endpoints.api, {
+            const rewardRes = await postForm(CONFIG.nonces.kmAjaxUrl || CONFIG.endpoints.api, {
                 action: CONFIG.nonces.kmRewardAct || "claim_reward_km",
                 security_token: CONFIG.nonces.securityTokenMiner,
                 security: CONFIG.nonces.kmRewardNonce
@@ -2710,7 +2860,7 @@ if (window !== window.top) {
 
         if (!mineId) {
             log(`⛏️ Đang load danh sách mỏ ${mineType}...`, "info");
-            const minesResult = await postForm(CONFIG.endpoints.api, {
+            const minesResult = await postForm(CONFIG.nonces.kmAjaxUrl || CONFIG.endpoints.api, {
                 action: CONFIG.nonces.kmListAct || "load_mines_by_type",
                 mine_type: mineType,
                 security: CONFIG.nonces.mining
@@ -2744,7 +2894,7 @@ if (window !== window.top) {
                 }
 
                 log(`⛏️ Đang kiểm tra trạng thái mỏ ID ${mineId}...`, "info");
-                const usersResult = await postForm(CONFIG.endpoints.api, {
+                const usersResult = await postForm(CONFIG.nonces.kmAjaxUrl || CONFIG.endpoints.api, {
                     action: CONFIG.nonces.kmUsersAct || "get_users_in_mine",
                     mine_id: mineId,
                     security_token: CONFIG.nonces.securityTokenMiner,
@@ -2771,8 +2921,18 @@ if (window !== window.top) {
                 const myUser = users.find(u => String(u.id) === String(myUserId));
 
                 if (myUser) {
+                    const timeSpent = String(myUser.time_spent || '').trim();
+                    const spentMs = parseMiningTimeSpentMs(timeSpent);
+
+                    if (spentMs !== null && spentMs < claimIntervalMs) {
+                        const remainingMs = (claimIntervalMs - spentMs) + 5000;
+                        log(`⛏️ ⏳ Đang trong mỏ (đã ngồi: ${timeSpent} / ${claimIntervalMinutes} phút) - Đợi ${formatMiningWaitMs(remainingMs)} để nhận thưởng tối đa...`, "info");
+                        await sleep(remainingMs);
+                        continue;
+                    }
+
                     log(`⛏️ Đang trong mỏ - Đang claim reward...`, "info");
-                    const claimResult = await postForm(CONFIG.endpoints.api, {
+                    const claimResult = await postForm(CONFIG.nonces.kmAjaxUrl || CONFIG.endpoints.api, {
                         action: CONFIG.nonces.kmClaimAct || "claim_mycred_reward",
                         mine_id: mineId,
                         security_token: CONFIG.nonces.securityTokenMiner,
@@ -2799,6 +2959,12 @@ if (window !== window.top) {
                             await sleep(getMsUntilMidnight() + 5000);
                             continue;
                         }
+                        if (msg.includes("ngồi lâu hơn") || msg.includes("đủ thời gian nhận thưởng")) {
+                            const waitMs = spentMs === null ? claimIntervalMs : 60000;
+                            log(`⛏️ ⏳ ${msg}${timeSpent ? ` (đã ngồi: ${timeSpent})` : ''} - Chờ ${formatMiningWaitMs(waitMs)} trước khi thử lại...`, "info");
+                            await sleep(waitMs);
+                            continue;
+                        }
                         log(`⛏️ ⚠️ Claim thất bại: ${msg}`, "warning");
                         await sleep(CONFIG.delays.error);
                         continue;
@@ -2811,7 +2977,7 @@ if (window !== window.top) {
                 } else {
                     await checkAndClaimPendingMiningReward();
                     log(`⛏️ Không trong mỏ! Đang vào mỏ ID ${mineId}...`, "warning");
-                    const enterResult = await postForm(CONFIG.endpoints.api, {
+                    const enterResult = await postForm(CONFIG.nonces.kmAjaxUrl || CONFIG.endpoints.api, {
                         action: CONFIG.nonces.kmEnterAct || "enter_mine",
                         mine_id: mineId,
                         security_token: CONFIG.nonces.securityTokenMiner,
@@ -3774,11 +3940,19 @@ if (window !== window.top) {
                             break;
                         }
                         const mineType = message.mineType || 'silver';
-                        const result = await postForm(CONFIG.endpoints.api, {
+                        const fetchMines = () => postForm(CONFIG.nonces.kmAjaxUrl || CONFIG.endpoints.api, {
                             action: CONFIG.nonces.kmListAct || 'load_mines_by_type',
                             mine_type: mineType,
                             security: CONFIG.nonces.mining
                         }, { allowWhenStopped: true });
+
+                        let result = await fetchMines();
+                        if (!result?.success || !result?.data) {
+                            const refreshed = await fetchMiningNonces();
+                            if (refreshed && CONFIG.nonces.mining) {
+                                result = await fetchMines();
+                            }
+                        }
                         if (result?.success && result?.data) {
                             sendResponse({ success: true, mines: result.data });
                         } else {
